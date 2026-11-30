@@ -358,7 +358,11 @@ residual_summary <- toy_log %>%
 
 View(residual_summary)
 
-
+write.csv(
+  residual_summary,
+  "data/residual_summary.csv",
+  row.names = FALSE
+)
 
 
 
