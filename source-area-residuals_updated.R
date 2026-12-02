@@ -284,7 +284,7 @@ source_area_residuals_one_group <- function(
   sites$predicted_log10_load <- NA_real_
 
   # --- Fit the master regression ---
-  fit <- NULL.   #Added this to prevent function from using non-existent model based on # of usable sites
+  fit <- NULL   #Added this to prevent function from using non-existent model based on # of usable sites
   usable <- stats::complete.cases(model_frame)
   watershed_summary <- data.frame(
     source_area_model = model,
@@ -330,7 +330,7 @@ source_area_residuals_one_group <- function(
   # for all observations at a site. Now, predicted value is calculated using the individual Q for each observation, 
   # which results in different predicted values for each observation at a site. 
   
-  observations$predicted_log10_load <- NA_real_. 
+  observations$predicted_log10_load <- NA_real_ 
   
   if (!is.null(fit)) {
     

@@ -28,9 +28,66 @@
 #### Packages ####
 library(tidyverse)
 library(patchwork)
-library(watershedmetrics)
 library(SSN2)
-source("source_area_residuals_updated.R")
+
+# source_area_residuals_updated.R calls three small plumbing helpers it
+# doesn't define: by_constituent_and_watershed() (constituent/watershed
+# dispatch), valid_identifier() (flags missing/blank IDs), and
+# first_occurrence_rows() (duplicate-event resolution, only exercised when
+# event_col is supplied). These normally live inside the watershedmetrics
+# package, but we're deliberately NOT pulling them from there -- the package
+# copy needs updating and we only want this standalone file's logic. So
+# they're reimplemented here instead, scoped to exactly what this script
+# does: a named load_col vector (one or more constituents), watershed_col
+# and constituent_col always NULL, and event_col never supplied (every row
+# passed to source_area_residuals() here is already one distinct site-level
+# observation, so no duplicate-event check is ever needed).
+
+valid_identifier <- function(x) {
+  x_chr <- as.character(x)
+  !is.na(x_chr) & trimws(x_chr) != ""
+}
+
+first_occurrence_rows <- function(key_df, label, valid) {
+  # Not exercised anywhere in this script (we never pass event_col), but
+  # defined so source_area_residuals() still has it available: keeps the
+  # first row per key among valid rows, then the first among invalid rows
+  # whose key has no valid row at all.
+  key  <- do.call(paste, c(key_df, sep = "\r"))
+  keep <- rep(FALSE, length(key))
+  keep[valid]  <- !duplicated(key[valid])
+  keep[!valid] <- !duplicated(key[!valid]) & !(key[!valid] %in% key[valid])
+  if (anyDuplicated(key)) {
+    warning("Duplicate ", label, " rows detected; keeping the first occurrence of each.", call. = FALSE)
+  }
+  keep
+}
+
+by_constituent_and_watershed <- function(data, load_col, watershed_col, constituent_col, fun) {
+  if (!is.null(watershed_col) || !is.null(constituent_col)) {
+    stop("This standalone build only supports a named load_col vector with ",
+         "watershed_col and constituent_col left NULL -- the only calling ",
+         "pattern this script uses.", call. = FALSE)
+  }
+  labels <- names(load_col)
+  if (is.null(labels)) labels <- load_col
+  
+  group_results <- lapply(seq_along(load_col), function(k) {
+    res <- fun(data, unname(load_col[[k]]))
+    res$observations$Constituent      <- labels[k]
+    res$by_site$Constituent           <- labels[k]
+    res$watershed_summary$Constituent <- labels[k]
+    res
+  })
+  
+  list(
+    observations      = bind_rows(lapply(group_results, `[[`, "observations")),
+    by_site           = bind_rows(lapply(group_results, `[[`, "by_site")),
+    watershed_summary = bind_rows(lapply(group_results, `[[`, "watershed_summary"))
+  )
+}
+
+source("source-area-residuals_updated.R")
 theme_set(theme_classic(base_size = 11))
 
 #### ----- nm ----- ####
@@ -39,11 +96,11 @@ theme_set(theme_classic(base_size = 11))
 data_out_dir <- "data"
 plot_dir     <- "plots"
 
-constituents <- c("TDN", "TDP")   # match the exact column names in [ws]_clean.csv
+constituents <- c("NPOC..mg.C.L.", "TDN..mg.N.L.")
 
-n_iter       <- 10000
+n_iter       <- 1000   # first-pass value; raise once the setup checks out
 site_grid    <- c(3:50, 75, 100, 150, 300)
-min_n_sample <- 10                # SAR needs more df than leverage; floor the grid
+min_n_sample <- 5                # SAR needs more df than leverage; floor the grid
 
 actual_n_sites <- 23
 outlet_site_id <- "USF12"
@@ -92,45 +149,93 @@ sigma_from_resid <- function(resid, k) {
 ## Fit SAR on one draw's data (AQ by default, A as the lightweight check),
 ## return sigma_hat + mean|resid| + a fit-failure flag.
 fit_sar_draw <- function(d, cc, model = "AQ") {
+  # There's no `model` argument on source_area_residuals() itself -- A vs. AQ
+  # is selected purely by whether discharge_col is supplied (NULL = area-only).
   k <- if (model == "AQ") 3 else 2
   if (nrow(d) < k + 1) return(c(sigma_hat = NA_real_, mean_abs_resid = NA_real_, failed = 1))
   out <- tryCatch(
-    source_area_residuals(d, area_col = "Area.m2", discharge_col = "Q",
-                          load_col = setNames(paste0("Load_", cc), cc),
-                          site_col = "Site", model = model),
+    source_area_residuals(d, load_col = setNames(paste0("Load_", cc), cc), site_col = "Site",
+                          contributing_area_col = "Area.m2",
+                          discharge_col = if (model == "AQ") "Q" else NULL),
     error = function(e) NULL)
   if (is.null(out)) return(c(sigma_hat = NA_real_, mean_abs_resid = NA_real_, failed = 1))
-  resid <- out$by_site[[cc]]$mean_source_area_residual
+  # a single named load_col means by_site already holds just this constituent's rows
+  resid <- out$by_site$mean_source_area_residual
   c(sigma_hat = sigma_from_resid(resid, k), mean_abs_resid = mean(abs(resid), na.rm = TRUE), failed = 0)
 }
 
 ## Assign each synthetic point to the real site it is genuinely upstream of
 ## (true network-routed distance via SSN2, not Euclidean or an area heuristic),
 ## so synthetic discharge is bootstrapped from a hydrologically sensible source.
-assign_upstream_site <- function(ssn_object, outlet_site_id) {
+assign_upstream_site <- function(ssn_object, outlet_site_id, valid_sites) {
+  # ssn_get_stream_distmat()'s row/column names are SSN2's internal `pid`
+  # values, NOT predID ("P1".."Pm") or Site -- same gotcha 02_build_synthetic_data.R
+  # already works around. preds$predpts and obs both already carry plain pid/
+  # predID/Site columns (confirmed directly in ssn_objects.rds), so build the
+  # pid-keyed lookups straight from those rather than via ssn_get_netgeom(),
+  # which adds a reformatting step we have no independent way to check here.
+  pred_lookup     <- setNames(ssn_object$preds$predpts$predID, as.character(ssn_object$preds$predpts$pid))
+  site_lookup_all <- setNames(ssn_object$obs$Site, as.character(ssn_object$obs$pid))
+  
   dm <- ssn_get_stream_distmat(ssn_object, name = "predpts")
-  a  <- t(dm$dist.net1.a)   # pred rows x obs cols; a>0 -> pred upstream of obs
-  b  <- dm$dist.net1.b      # pred rows x obs cols; b>0 -> pred downstream of obs
-  obs_site_ids <- as.data.frame(ssn_object$obs)$Site
-  pred_ids     <- rownames(a)
+  a  <- t(dm$dist.net1.a)   # pred rows x obs cols (pid-named); a>0 -> pred upstream of obs
+  b  <- dm$dist.net1.b      # pred rows x obs cols (pid-named); b>0 -> pred downstream of obs
+  
+  # Fail loudly here, with specifics, rather than three steps downstream as a
+  # bare "subscript out of bounds" -- if the pid keys don't line up this says why.
+  bad_pred <- setdiff(rownames(a), names(pred_lookup))
+  bad_obs  <- setdiff(colnames(a), names(site_lookup_all))
+  if (length(bad_pred) || length(bad_obs)) {
+    stop("assign_upstream_site(): ", length(bad_pred), " predpt pid(s) and ", length(bad_obs),
+         " obs pid(s) in the distance matrix aren't in preds$predpts$pid / obs$pid.", call. = FALSE)
+  }
+  
+  # ssn_object$obs can include sites with no entry in clean_prepped (and so no
+  # specific-discharge pool to bootstrap from) -- restrict candidates to sites
+  # that actually have data, so every assignment is guaranteed usable.
+  keep_pid    <- names(site_lookup_all)[site_lookup_all %in% valid_sites]
+  a           <- a[, keep_pid, drop = FALSE]
+  b           <- b[, keep_pid, drop = FALSE]
+  site_lookup <- site_lookup_all[keep_pid]
+  
   assigned <- sapply(seq_len(nrow(a)), function(p) {
     up <- a[p, ] > 0 & b[p, ] == 0
     if (!any(up)) return(outlet_site_id)
-    obs_site_ids[up][which.min(a[p, up])]
+    nearest_obs_pid <- colnames(a)[up][which.min(a[p, up])]
+    site_lookup[[nearest_obs_pid]]
   })
-  setNames(assigned, pred_ids)
+  names(assigned) <- pred_lookup[rownames(a)]   # keyed by predID ("P1".."Pm"), matching pred_ids elsewhere
+  assigned
 }
 
 ## One-time real-data SAR baseline (AQ model), computed once for all constituents.
-real_sar <- source_area_residuals(clean_prepped, area_col = "Area.m2", discharge_col = "Q",
-                                  load_col = setNames(paste0("Load_", constituents), constituents),
-                                  site_col = "Site", model = "AQ")
+## by_constituent_and_watershed() stacks all constituents into one data frame
+## with a Constituent column (not a per-constituent list), so pull each out by filtering.
+real_sar <- source_area_residuals(clean_prepped, load_col = setNames(paste0("Load_", constituents), constituents),
+                                  site_col = "Site", contributing_area_col = "Area.m2", discharge_col = "Q")
 
 ref_sar_real_by_cc <- setNames(
-  sapply(constituents, function(cc) sigma_from_resid(real_sar$by_site[[cc]]$mean_source_area_residual, k = 3)),
+  sapply(constituents, function(cc) {
+    resid <- real_sar$by_site$mean_source_area_residual[real_sar$by_site$Constituent == cc]
+    sigma_from_resid(resid, k = 3)
+  }),
   constituents)
 
-assigned_site <- assign_upstream_site(ssn_obj, outlet_site_id)
+assigned_site <- assign_upstream_site(ssn_obj, outlet_site_id, valid_sites = unique(clean_prepped$Site))
+cat("assigned_site covers", length(assigned_site), "predpts; predpts_attributes.csv has", nrow(predpts_attrs),
+    "rows -- these should match (both come from the same predpts set).\n")
+
+# Every site assigned_site can point to (including the outlet_site_id fallback)
+# must have a real_site_sd_pool entry, or the discharge bootstrap below hands
+# sample() a zero-length vector and fails deep inside sample.int() with an
+# unhelpful "invalid first argument". Fail here instead, naming the site(s).
+missing_pool_sites <- setdiff(unique(assigned_site), names(real_site_sd_pool))
+if (length(missing_pool_sites)) {
+  stop("assigned_site references site(s) with no entry in real_site_sd_pool: ",
+       paste(missing_pool_sites, collapse = ", "),
+       " -- ssn_object$obs$Site and clean_prepped$Site must use matching site names/spelling.",
+       call. = FALSE)
+}
 
 # NOTE: unlike leverage's closed-form arithmetic, each SAR draw below refits
 # a regression, so this is far more expensive per-iteration. Consider a
@@ -491,9 +596,9 @@ ggsave(file.path(plot_dir, "sar_distribution_plot_nm.png"), p_dist_sar, width = 
 data_out_dir <- "data"
 plot_dir     <- "plots"
 
-constituents <- c("TDN", "TDP")   # match the exact column names in [ws]_clean.csv
+constituents <- c("NPOC..mg.C.L.", "TDN..mg.N.L.")
 
-n_iter       <- 10000
+n_iter       <- 100   # first-pass value; raise once the setup checks out
 site_grid    <- c(3:50, 75, 100, 150, 300)
 min_n_sample <- 10
 
@@ -527,15 +632,31 @@ clean_prepped <- clean %>%
 
 real_site_sd_pool <- split(clean_prepped$SpecificDischarge, clean_prepped$Site)
 
-real_sar <- source_area_residuals(clean_prepped, area_col = "Area.m2", discharge_col = "Q",
-                                  load_col = setNames(paste0("Load_", constituents), constituents),
-                                  site_col = "Site", model = "AQ")
+real_sar <- source_area_residuals(clean_prepped, load_col = setNames(paste0("Load_", constituents), constituents),
+                                  site_col = "Site", contributing_area_col = "Area.m2", discharge_col = "Q")
 
 ref_sar_real_by_cc <- setNames(
-  sapply(constituents, function(cc) sigma_from_resid(real_sar$by_site[[cc]]$mean_source_area_residual, k = 3)),
+  sapply(constituents, function(cc) {
+    resid <- real_sar$by_site$mean_source_area_residual[real_sar$by_site$Constituent == cc]
+    sigma_from_resid(resid, k = 3)
+  }),
   constituents)
 
-assigned_site <- assign_upstream_site(ssn_obj, outlet_site_id)
+assigned_site <- assign_upstream_site(ssn_obj, outlet_site_id, valid_sites = unique(clean_prepped$Site))
+cat("assigned_site covers", length(assigned_site), "predpts; predpts_attributes.csv has", nrow(predpts_attrs),
+    "rows -- these should match (both come from the same predpts set).\n")
+
+# Every site assigned_site can point to (including the outlet_site_id fallback)
+# must have a real_site_sd_pool entry, or the discharge bootstrap below hands
+# sample() a zero-length vector and fails deep inside sample.int() with an
+# unhelpful "invalid first argument". Fail here instead, naming the site(s).
+missing_pool_sites <- setdiff(unique(assigned_site), names(real_site_sd_pool))
+if (length(missing_pool_sites)) {
+  stop("assigned_site references site(s) with no entry in real_site_sd_pool: ",
+       paste(missing_pool_sites, collapse = ", "),
+       " -- ssn_object$obs$Site and clean_prepped$Site must use matching site names/spelling.",
+       call. = FALSE)
+}
 
 #### Varying sample size in space ####
 
